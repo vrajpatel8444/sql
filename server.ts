@@ -127,30 +127,50 @@ async function startServer() {
         .filter(Boolean)
         .join('\n\n---\n\n');
 
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        input: fullPrompt,
-        system_instruction: systemInstruction,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: AGENT_RESPONSE_SCHEMA as any,
-        },
-      });
+      const callGemini = async (modelName: string) => {
+        return ai.interactions.create({
+          model: modelName,
+          input: fullPrompt,
+          system_instruction: systemInstruction,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: AGENT_RESPONSE_SCHEMA as any,
+          },
+        });
+      };
+
+      let interaction;
+      try {
+        interaction = await callGemini('gemini-3.5-flash-lite');
+      } catch (firstErr: any) {
+        const msg = String(firstErr?.message || '');
+        if (/403|401|API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+          throw firstErr;
+        }
+        interaction = await callGemini('gemini-helium');
+      }
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
         return res.status(502).json({ error: 'The AI agent returned an empty response.' });
       }
 
+      const cleanedJson = rawText
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
       let parsed: { explanation: string; sql: string; title: string; tips: string[] };
       try {
-        parsed = JSON.parse(rawText);
+        parsed = JSON.parse(cleanedJson);
       } catch {
+        // Attempt to extract inline SQL code block if model returned plain text
+        const sqlBlock = rawText.match(/```sql\s*([\s\S]*?)```/i);
         parsed = {
-          explanation: rawText,
-          sql: '',
+          explanation: rawText.replace(/```sql\s*[\s\S]*?```/i, '').trim() || rawText,
+          sql: sqlBlock ? sqlBlock[1].trim() : '',
           title: 'AI Response',
           tips: [],
         };
@@ -158,7 +178,7 @@ async function startServer() {
 
       return res.json({
         explanation: String(parsed.explanation || ''),
-        sql: String(parsed.sql || '').replace(/^```sql\s*/i, '').replace(/```$/g, '').trim(),
+        sql: String(parsed.sql || '').replace(/^```(?:sql)?\s*/i, '').replace(/```\s*$/g, '').trim(),
         title: String(parsed.title || 'AI Query'),
         tips: Array.isArray(parsed.tips) ? parsed.tips.map(String).slice(0, 3) : [],
       });

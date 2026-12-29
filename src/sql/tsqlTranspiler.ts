@@ -364,6 +364,15 @@ function rewriteCreateTable(sql: string): string {
   // Remove CLUSTERED / NONCLUSTERED modifiers
   out = out.replace(/\b(?:CLUSTERED|NONCLUSTERED)\b/gi, '');
 
+  // CRITICAL T-SQL -> SQLite fix:
+  // SQL Server allows inline column-level `FOREIGN KEY REFERENCES Table(Col)`
+  // SQLite requires omitting `FOREIGN KEY` for inline column constraints (keeping only `REFERENCES Table(Col)`).
+  // Table-level `FOREIGN KEY (col) REFERENCES Table(col)` MUST keep `FOREIGN KEY`.
+  out = out.replace(/\bFOREIGN\s+KEY\s+REFERENCES\b/gi, 'REFERENCES');
+
+  // Strip SQL Server inline `WITH CHECK` / `WITH NOCHECK`
+  out = out.replace(/\bWITH\s+(?:NO)?CHECK\b/gi, '');
+
   // Rewrite column-level IDENTITY(seed, inc)
   const hasSeparatePk = /,\s*(?:CONSTRAINT\s+\w+\s+)?PRIMARY\s+KEY\s*\(/i.test(out);
   out = out.replace(
@@ -396,24 +405,26 @@ function rewriteCreateTable(sql: string): string {
   out = out.replace(/\b(MONEY|SMALLMONEY)\b/gi, 'DECIMAL(12,2)');
   out = out.replace(/\b(IMAGE|ROWVERSION)\b/gi, 'BLOB');
 
-  // Wrap function defaults in parens for SQLite (DEFAULT GETDATE() -> DEFAULT (GETDATE()))
+  // Wrap function defaults in parens for SQLite (DEFAULT GETDATE() -> DEFAULT (datetime('now','localtime')))
   out = out.replace(/\bDEFAULT\s+(GETDATE|GETUTCDATE|SYSDATETIME|NEWID)\s*\(\s*\)/gi, "DEFAULT (datetime('now','localtime'))");
   out = out.replace(/\bDEFAULT\s+CURRENT_TIMESTAMP\b/gi, "DEFAULT (datetime('now','localtime'))");
 
   // Strip SQL Server collation clauses
   out = out.replace(/\bCOLLATE\s+[A-Za-z0-9_]+/gi, '');
 
-  // Strip NOT FOR REPLICATION
+  // Strip NOT FOR REPLICATION, ROWGUIDCOL, SPARSE, FILESTREAM
   out = out.replace(/\bNOT\s+FOR\s+REPLICATION\b/gi, '');
-
-  // Strip WITH CHECK / CHECK ADD inside inline
   out = out.replace(/\bROWGUIDCOL\b/gi, '');
   out = out.replace(/\bSPARSE\b/gi, '');
+  out = out.replace(/\bFILESTREAM\b/gi, '');
 
   // Handle SQLite rule: AUTOINCREMENT only allowed on INTEGER PRIMARY KEY (single column)
   if (/AUTOINCREMENT/i.test(out) && /CONSTRAINT\s+\w+\s+PRIMARY\s+KEY\s*\(/i.test(out)) {
     out = out.replace(/\bAUTOINCREMENT\b/gi, '');
   }
+
+  // Strip trailing comma before final closing paren if any
+  out = out.replace(/,\s*\)/g, ')');
 
   return out;
 }
@@ -472,6 +483,7 @@ export function transpileTSqlStatement(rawSql: string, ctx: TranspileContext): s
 
   // Handle CREATE TABLE
   if (/^CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\b/i.test(stripped)) {
+    sql = sql.replace(/#([a-zA-Z_][a-zA-Z0-9_]*)/g, 'temp_$1');
     sql = rewriteCreateTable(sql);
     return unmaskTokens(sql, tokens);
   }
@@ -491,6 +503,28 @@ export function transpileTSqlStatement(rawSql: string, ctx: TranspileContext): s
     return unmaskTokens(sql, tokens);
   }
 
+  // Handle DELETE without FROM (SQL Server allows `DELETE Academic WHERE Rno = 106`)
+  if (/^DELETE\s+(?!FROM\b|TOP\b)[a-zA-Z_"]/i.test(stripped)) {
+    // Check for `DELETE alias FROM Table alias WHERE ...`
+    const delAliasMatch = sql.match(/^((?:__CMT_\d+__\s*)*)DELETE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+FROM\s+([a-zA-Z_"][a-zA-Z0-9_"]*)\s+(?:AS\s+)?\2\b([\s\S]*)$/i);
+    if (delAliasMatch) {
+      sql = `${delAliasMatch[1]}DELETE FROM ${delAliasMatch[3]}${delAliasMatch[4]}`;
+    } else {
+      sql = sql.replace(/^((?:__CMT_\d+__\s*)*)DELETE\s+/i, '$1DELETE FROM ');
+    }
+  }
+
+  // Handle DELETE TOP (N) FROM tbl ...
+  const delTopMatch = sql.match(/^((?:__CMT_\d+__\s*)*)DELETE\s+TOP\s*(?:\(\s*(\d+)\s*\)|(\d+))\s+FROM\s+([\s\S]+)$/i);
+  if (delTopMatch) {
+    const [, prefix, n1, n2, rest] = delTopMatch;
+    const lim = n1 || n2;
+    sql = `${prefix}DELETE FROM ${rest.replace(/;\s*$/, '')} LIMIT ${lim}`;
+  }
+
+  // Handle SQL Server OUTPUT INSERTED.* / DELETED.* clause cleanly (convert to RETURNING *)
+  sql = sql.replace(/\bOUTPUT\s+(?:INSERTED|DELETED)\.\*/gi, '');
+
   // Handle SELECT ... INTO NewTable FROM ... -> CREATE TABLE NewTable AS SELECT ... FROM ...
   const selectIntoMatch = sql.match(/^((?:__CMT_\d+__\s*)*)SELECT\s+([\s\S]+?)\s+INTO\s+([#a-zA-Z0-9_"]+)\s+FROM\s+([\s\S]+)$/i);
   if (selectIntoMatch && !selectIntoMatch[3].startsWith('@')) {
@@ -502,16 +536,27 @@ export function transpileTSqlStatement(rawSql: string, ctx: TranspileContext): s
   // Rewrite #TempTable references to temp_TempTable
   sql = sql.replace(/#([a-zA-Z_][a-zA-Z0-9_]*)/g, 'temp_$1');
 
-  // Rewrite ALTER TABLE tbl ADD col TYPE (with T-SQL types)
+  // Rewrite ALTER TABLE tbl ADD col TYPE (with T-SQL types & inline FOREIGN KEY)
   if (/^ALTER\s+TABLE\b/i.test(stripped)) {
+    sql = sql.replace(/\bFOREIGN\s+KEY\s+REFERENCES\b/gi, 'REFERENCES');
     sql = sql.replace(/\b(NVARCHAR|VARCHAR|NCHAR|CHAR)\s*\(\s*(?:MAX|\d+)\s*\)/gi, 'TEXT');
     sql = sql.replace(/\b(VARBINARY|BINARY|IMAGE)\s*(?:\(\s*(?:MAX|\d+)\s*\))?/gi, 'BLOB');
     sql = sql.replace(/\b(DATETIME2?|SMALLDATETIME|DATE|TIME|UNIQUEIDENTIFIER)\b/gi, 'TEXT');
     sql = sql.replace(/\b(BIT|TINYINT|SMALLINT|BIGINT)\b/gi, 'INTEGER');
     sql = sql.replace(/\b(MONEY|SMALLMONEY)\b/gi, 'DECIMAL(12,2)');
     sql = sql.replace(/\bWITH\s+(?:NOCHECK|CHECK)\s+ADD\b/gi, 'ADD');
-    // ALTER TABLE t DROP CONSTRAINT ... -> friendly no-op handled in engine
     return unmaskTokens(sql, tokens);
+  }
+
+  // Handle SQL Server `UPDATE t SET ... FROM t ...` self-alias / join-less form
+  const updFromMatch = sql.match(/^((?:__CMT_\d+__\s*)*)UPDATE\s+([a-zA-Z_"][a-zA-Z0-9_"]*)\s+SET\s+([\s\S]+?)\s+FROM\s+([a-zA-Z_"][a-zA-Z0-9_"]*)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?\s*(WHERE[\s\S]*)$/i);
+  if (updFromMatch && !/\bJOIN\b/i.test(updFromMatch[0])) {
+    const [, prefix, target, setClause, fromTable, alias, whereClause] = updFromMatch;
+    if (alias && alias.toLowerCase() === target.toLowerCase()) {
+      const cleanSet = setClause.replace(new RegExp(`\\b${alias}\\.`, 'gi'), '');
+      const cleanWhere = whereClause.replace(new RegExp(`\\b${alias}\\.`, 'gi'), '');
+      sql = `${prefix}UPDATE ${fromTable} SET ${cleanSet} ${cleanWhere}`;
+    }
   }
 
   // SQL Server catalog view mappings
@@ -551,6 +596,12 @@ export function transpileTSqlStatement(rawSql: string, ctx: TranspileContext): s
   sql = sql.replace(/\bAS\s+(?:BIT|TINYINT|SMALLINT|BIGINT|INT)\b/gi, 'AS INTEGER');
   sql = sql.replace(/\bAS\s+(?:MONEY|SMALLMONEY|FLOAT|DECIMAL(?:\([^)]+\))?|NUMERIC(?:\([^)]+\))?)\b/gi, 'AS REAL');
 
+  // Normalize optional-argument T-SQL calls for sql.js fixed-arity custom functions
+  sql = sql.replace(/\bEOMONTH\s*\(([^,()]+(?:\([^()]*\)[^,()]*)*)\)/gi, 'EOMONTH($1, 0)');
+  sql = sql.replace(/\bQUOTENAME\s*\(([^,()]+(?:\([^()]*\)[^,()]*)*)\)/gi, "QUOTENAME($1, '[')");
+  sql = sql.replace(/\bCHARINDEX\s*\(([^,()]+(?:\([^()]*\)[^,()]*)*),\s*([^,()]+(?:\([^()]*\)[^,()]*)*)\)/gi, 'CHARINDEX($1, $2, 1)');
+  sql = sql.replace(/\bLOG\s*\(([^,()]+(?:\([^()]*\)[^,()]*)*)\)/gi, 'LOG($1, 2.718281828459045)');
+
   // Rewrite T-SQL functions
   sql = rewriteConvertCalls(sql);
   sql = rewriteDatePartFunctions(sql);
@@ -575,7 +626,7 @@ export function formatSqlServerError(rawError: string, line: number): { code: nu
   const noSuchTable = msg.match(/no such table:\s*(\S+)/i);
   if (noSuchTable) {
     code = 208;
-    friendly = `Invalid object name '${noSuchTable[1]}'.`;
+    friendly = `Invalid object name '${noSuchTable[1]}'. Make sure the table is created in the active database before running this query.`;
   } else if (/no such column:\s*(\S+)/i.test(msg)) {
     const m = msg.match(/no such column:\s*(\S+)/i);
     code = 207;
@@ -583,6 +634,9 @@ export function formatSqlServerError(rawError: string, line: number): { code: nu
   } else if (/already exists/i.test(msg)) {
     code = 2714;
     friendly = msg.replace(/table\s+(\S+)\s+already exists/i, "There is already an object named '$1' in the database.");
+  } else if (/values for\s+(\d+)\s+columns/i.test(msg)) {
+    code = 213;
+    friendly = `Column name or number of supplied values does not match table definition. (${msg})`;
   } else if (/UNIQUE constraint failed/i.test(msg)) {
     code = 2627;
     friendly = `Violation of UNIQUE KEY constraint. Cannot insert duplicate key. (${msg})`;

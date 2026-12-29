@@ -70,9 +70,66 @@ function getIsoWeek(date: Date): number {
   return Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
 }
 
+const STATEMENT_START_VERBS = new Set([
+  'SELECT',
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'CREATE',
+  'DROP',
+  'ALTER',
+  'TRUNCATE',
+  'USE',
+  'DECLARE',
+  'PRINT',
+  'EXEC',
+  'EXECUTE',
+  'WITH',
+  'SET',
+  'MERGE',
+]);
+
+const NON_SPLIT_PREDECESSORS = new Set([
+  'UNION',
+  'ALL',
+  'INTERSECT',
+  'EXCEPT',
+  'AS',
+  'INTO',
+  'FROM',
+  'VALUES',
+  'FOR',
+  'ON',
+  'THEN',
+  'ELSE',
+  'IF',
+  'WHILE',
+  'BEGIN',
+  'END',
+  'OR',
+  'AND',
+  'DO',
+  'NOTHING',
+  'CASCADE',
+  'RESTRICT',
+  'ACTION',
+  'NULL',
+  'DEFAULT',
+  'CONSTRAINT',
+  'KEY',
+  'PRIMARY',
+  'FOREIGN',
+  'UNIQUE',
+  'CHECK',
+  'NOT',
+  'REFERENCES',
+  'RETURNS',
+  'OUTPUT',
+]);
+
 /**
- * Split a SQL block into top-level statements by semicolons while keeping quotes,
- * comments, and BEGIN ... END blocks intact.
+ * Split a SQL block into top-level statements by semicolons OR implicit T-SQL statement boundaries
+ * so scripts without semicolons (e.g. stacked SELECTs, CREATE TABLE + INSERT + SELECT) run just like SSMS.
  */
 function splitStatements(sql: string): { text: string; lineOffset: number }[] {
   const stmts: { text: string; lineOffset: number }[] = [];
@@ -82,6 +139,27 @@ function splitStatements(sql: string): { text: string; lineOffset: number }[] {
   let i = 0;
   let beginDepth = 0;
   let parenDepth = 0;
+  let currentHasContent = false;
+  let lastWord = '';
+  let lastCharBeforeWord = '';
+  let atLineStart = true;
+  let currentFirstVerb = '';
+  let sawWithCteClose = false;
+  let sawValuesInInsert = false;
+
+  const flush = (endPos: number) => {
+    const piece = sql.slice(start, endPos).trim();
+    if (piece) {
+      stmts.push({ text: piece, lineOffset: stmtLine });
+    }
+    start = endPos;
+    stmtLine = line;
+    currentHasContent = false;
+    currentFirstVerb = '';
+    sawWithCteClose = false;
+    sawValuesInInsert = false;
+    lastWord = '';
+  };
 
   while (i < sql.length) {
     const ch = sql[i];
@@ -95,7 +173,10 @@ function splitStatements(sql: string): { text: string; lineOffset: number }[] {
     if (ch === '/' && sql[i + 1] === '*') {
       i += 2;
       while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
-        if (sql[i] === '\n') line++;
+        if (sql[i] === '\n') {
+          line++;
+          atLineStart = true;
+        }
         i++;
       }
       i += 2;
@@ -103,6 +184,9 @@ function splitStatements(sql: string): { text: string; lineOffset: number }[] {
     }
     // Skip string literal
     if (ch === "'") {
+      currentHasContent = true;
+      atLineStart = false;
+      lastWord = '__STR__';
       i++;
       while (i < sql.length) {
         if (sql[i] === "'" && sql[i + 1] === "'") {
@@ -119,6 +203,9 @@ function splitStatements(sql: string): { text: string; lineOffset: number }[] {
     }
     // Skip bracket identifier
     if (ch === '[') {
+      currentHasContent = true;
+      atLineStart = false;
+      lastWord = '__IDENT__';
       i++;
       while (i < sql.length && sql[i] !== ']') {
         if (sql[i] === '\n') line++;
@@ -130,52 +217,110 @@ function splitStatements(sql: string): { text: string; lineOffset: number }[] {
 
     if (ch === '\n') {
       line++;
+      atLineStart = true;
+      i++;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
       i++;
       continue;
     }
 
     if (ch === '(') {
       parenDepth++;
+      currentHasContent = true;
+      atLineStart = false;
+      lastCharBeforeWord = '(';
+      lastWord = '(';
       i++;
       continue;
     }
     if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
+      if (parenDepth === 0 && currentFirstVerb === 'WITH') {
+        sawWithCteClose = true;
+      }
+      currentHasContent = true;
+      atLineStart = false;
+      lastCharBeforeWord = ')';
+      lastWord = ')';
       i++;
       continue;
     }
 
-    // Detect BEGIN / END keywords at top level
+    if (ch === ';' && parenDepth === 0 && beginDepth === 0) {
+      flush(i);
+      start = i + 1;
+      stmtLine = line;
+      atLineStart = true;
+      i++;
+      continue;
+    }
+
+    // Detect keywords at top level
     if (/[a-zA-Z_]/.test(ch)) {
       let end = i;
       while (end < sql.length && /[a-zA-Z0-9_]/.test(sql[end])) end++;
       const word = sql.slice(i, end).toUpperCase();
+
       if (parenDepth === 0) {
         if (word === 'BEGIN') {
           const rest = sql.slice(end).trimStart().toUpperCase();
-          // Don't increase depth for BEGIN TRAN/TRANSACTION
           if (!rest.startsWith('TRAN') && !rest.startsWith('WORK')) {
             beginDepth++;
           }
         } else if (word === 'END') {
           if (beginDepth > 0) beginDepth--;
+        } else if (
+          beginDepth === 0 &&
+          currentHasContent &&
+          atLineStart &&
+          STATEMENT_START_VERBS.has(word) &&
+          lastCharBeforeWord !== ',' &&
+          !NON_SPLIT_PREDECESSORS.has(lastWord)
+        ) {
+          const keepTogether =
+            (word === 'SELECT' && currentFirstVerb === 'INSERT' && !sawValuesInInsert) ||
+            (word === 'SELECT' && currentFirstVerb === 'CREATE' && /VIEW|PROC/i.test(sql.slice(start, i))) ||
+            (word === 'SELECT' && currentFirstVerb === 'WITH') ||
+            (word === 'SELECT' && currentFirstVerb === 'SELECT' && (lastWord === 'UNION' || lastWord === 'ALL' || lastWord === 'INTERSECT' || lastWord === 'EXCEPT')) ||
+            (word === 'SET' && (currentFirstVerb === 'UPDATE' || currentFirstVerb === 'DECLARE' || lastWord === 'ON' || lastWord === 'DELETE' || lastWord === 'UPDATE')) ||
+            (word === 'DROP' && currentFirstVerb === 'ALTER') ||
+            (word === 'ADD' && currentFirstVerb === 'ALTER') ||
+            ((word === 'DELETE' || word === 'UPDATE') && lastWord === 'ON') ||
+            (word === 'CREATE' && currentFirstVerb === 'CREATE' && /OR\s+ALTER/i.test(sql.slice(start, i))) ||
+            currentFirstVerb === 'IF' ||
+            currentFirstVerb === 'WHILE';
+
+          if (currentFirstVerb === 'WITH' && word === 'SELECT' && sawWithCteClose) {
+            currentFirstVerb = 'SELECT';
+            sawWithCteClose = false;
+          } else if (!keepTogether) {
+            flush(i);
+          }
         }
       }
+
+      if (parenDepth === 0 && currentFirstVerb === 'INSERT' && word === 'VALUES') {
+        sawValuesInInsert = true;
+      }
+
+      if (!currentHasContent && parenDepth === 0) {
+        currentFirstVerb = word;
+      }
+      currentHasContent = true;
+      atLineStart = false;
+      lastWord = word;
+      lastCharBeforeWord = '';
       i = end;
       continue;
     }
 
-    if (ch === ';' && parenDepth === 0 && beginDepth === 0) {
-      const piece = sql.slice(start, i).trim();
-      if (piece) {
-        stmts.push({ text: piece, lineOffset: stmtLine });
-      }
-      start = i + 1;
-      stmtLine = line;
-      i++;
-      continue;
-    }
-
+    currentHasContent = true;
+    atLineStart = false;
+    lastCharBeforeWord = ch;
+    lastWord = ch;
     i++;
   }
 
@@ -564,10 +709,10 @@ export class TSqlEngine {
       const d = parseJsDate(v);
       return d ? d.getDate() : null;
     });
-    fn('EOMONTH', (v: unknown, offset?: number) => {
+    fn('EOMONTH', (v: unknown, offset: unknown) => {
       const d = parseJsDate(v);
       if (!d) return null;
-      const m = d.getMonth() + 1 + (Number(offset) || 0);
+      const m = d.getMonth() + 1 + (offset !== undefined ? Number(offset) || 0 : 0);
       const eom = new Date(d.getFullYear(), m, 0);
       return formatSqlDate(eom, false);
     });
@@ -656,8 +801,8 @@ export class TSqlEngine {
       const st = Math.max(0, Number(start) - 1);
       return s.slice(st, st + Math.max(0, Number(len)));
     });
-    fn('CHARINDEX', (sub: unknown, str: unknown, start?: unknown) => {
-      if (sub === null || str === null) return null;
+    fn('CHARINDEX', (sub: unknown, str: unknown, start: unknown) => {
+      if (sub === null || str === null || sub === undefined || str === undefined) return null;
       const startIdx = start ? Math.max(0, Number(start) - 1) : 0;
       const idx = String(str).toLowerCase().indexOf(String(sub).toLowerCase(), startIdx);
       return idx === -1 ? 0 : idx + 1;
@@ -683,8 +828,8 @@ export class TSqlEngine {
     fn('UNICODE', (v: unknown) => (v === null || String(v).length === 0 ? null : String(v).charCodeAt(0)));
     fn('CHAR', (n: unknown) => (n === null ? null : String.fromCharCode(Number(n))));
     fn('NCHAR', (n: unknown) => (n === null ? null : String.fromCharCode(Number(n))));
-    fn('QUOTENAME', (v: unknown, q?: unknown) => {
-      if (v === null) return null;
+    fn('QUOTENAME', (v: unknown, q: unknown) => {
+      if (v === null || v === undefined) return null;
       const ch = q ? String(q)[0] : '[';
       const close = ch === '[' ? ']' : ch === '(' ? ')' : ch === '{' ? '}' : ch === '<' ? '>' : ch;
       return `${ch}${String(v)}${close}`;
@@ -729,9 +874,9 @@ export class TSqlEngine {
     fn('SQUARE', (v: unknown) => (v === null ? null : Number(v) * Number(v)));
     fn('POWER', (x: unknown, y: unknown) => (x === null || y === null ? null : Math.pow(Number(x), Number(y))));
     fn('SQRT', (x: unknown) => (x === null ? null : Math.sqrt(Number(x))));
-    fn('LOG', (x: unknown, base?: unknown) => {
-      if (x === null) return null;
-      return base ? Math.log(Number(x)) / Math.log(Number(base)) : Math.log(Number(x));
+    fn('LOG', (x: unknown, base: unknown) => {
+      if (x === null || x === undefined) return null;
+      return base !== undefined ? Math.log(Number(x)) / Math.log(Number(base)) : Math.log(Number(x));
     });
     fn('LOG10', (x: unknown) => (x === null ? null : Math.log10(Number(x))));
     fn('PI', () => Math.PI);

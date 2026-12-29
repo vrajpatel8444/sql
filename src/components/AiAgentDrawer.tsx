@@ -132,10 +132,14 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
     setInput('');
     setLoading(true);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
+
     try {
       const resp = await fetch('/api/ai-agent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message: trimmed,
           action,
@@ -154,7 +158,19 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
         }),
       });
 
-      const data = await resp.json().catch(() => ({}));
+      const contentType = resp.headers.get('content-type') || '';
+      const rawBody = await resp.text();
+      let data: any = {};
+      if (contentType.includes('application/json') || rawBody.trim().startsWith('{')) {
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          data = { error: rawBody.slice(0, 240) };
+        }
+      } else if (!resp.ok) {
+        data = { error: `Server returned HTTP ${resp.status}. Please retry in a moment.` };
+      }
+
       if (!resp.ok) {
         throw new Error(data?.error || `Request failed (${resp.status})`);
       }
@@ -173,15 +189,19 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
         onRunSql(aiMsg.sql, `${aiMsg.title?.replace(/[^a-zA-Z0-9]+/g, '_') || 'AI_Query'}.sql`);
       }
     } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError';
       setMessages((prev) => [
         ...prev,
         {
           id: `e_${Date.now()}`,
           role: 'error',
-          text: String(err?.message || 'Could not reach the AI Agent.'),
+          text: isTimeout
+            ? 'The AI request timed out after 45 seconds. Please try again.'
+            : String(err?.message || 'Could not reach the AI Agent.'),
         },
       ]);
     } finally {
+      window.clearTimeout(timeoutId);
       setLoading(false);
     }
   };
