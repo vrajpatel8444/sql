@@ -1,0 +1,154 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
+
+    /* SSMS 22 Light Theme */
+    --ssms-bg: #f3f3f3;
+    --ssms-chrome: #e9e9ec;
+    --ssms-surface: #ffffff;
+    --ssms-surface-alt: #f8f9fa;
+    --ssms-surface-hover: #e5edf5;
+    --ssms-border: #d4d4d8;
+    --ssms-border-subtle: #e4e4e7;
+    --ssms-text: #1b1b1f;
+    --ssms-text-muted: #52525b;
+    --ssms-text-subtle: #71717a;
+    --ssms-accent: #0067c0;
+    --ssms-accent-hover: #005a9e;
+    --ssms-accent-soft: #e0eef9;
+    --ssms-execute: #107c10;
+    --ssms-execute-hover: #0b5a0b;
+    --ssms-null-bg: #fff9c4;
+    --ssms-null-text: #5d5318;
+    --ssms-grid-header: #f0f0f2;
+    --ssms-grid-alt: #fafafa;
+    --ssms-row-sel: #cfe4f7;
+    --ssms-status-bg: #0067c0;
+    --ssms-status-text: #ffffff;
+    --ssms-error: #c42b1c;
+    --ssms-success: #0f7b0f;
+    --ssms-warning: #9d5d00;
+    --ssms-scrollbar-track: #f1f1f1;
+    --ssms-scrollbar-thumb: #c1c1c1;
+    --ssms-scrollbar-hover: #a1a1a1;
+  }
+
+  .dark {
+    /* SSMS 22 Dark Theme (Fluent / VS 2022–2026) */
+    --ssms-bg: #1e1e1e;
+    --ssms-chrome: #252526;
+    --ssms-surface: #1e1e1e;
+    --ssms-surface-alt: #252526;
+    --ssms-surface-hover: #2a2d2e;
+    --ssms-border: #3c3c3c;
+    --ssms-border-subtle: #2d2d30;
+    --ssms-text: #e4e4e7;
+    --ssms-text-muted: #a1a1aa;
+    --ssms-text-subtle: #71717a;
+    --ssms-accent: #0078d4;
+    --ssms-accent-hover: #1a86d9;
+    --ssms-accent-soft: #094771;
+    --ssms-execute: #3fb950;
+    --ssms-execute-hover: #2ea043;
+    --ssms-null-bg: #3b3520;
+    --ssms-null-text: #e6d08c;
+    --ssms-grid-header: #2d2d30;
+    --ssms-grid-alt: #222224;
+    --ssms-row-sel: #264f78;
+    --ssms-status-bg: #007acc;
+    --ssms-status-text: #ffffff;
+    --ssms-error: #f16a5e;
+    --ssms-success: #4ec970;
+    --ssms-warning: #e5b567;
+    --ssms-scrollbar-track: #1e1e1e;
+    --ssms-scrollbar-thumb: #424242;
+    --ssms-scrollbar-hover: #555555;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--ssms-bg);
+    color: var(--ssms-text);
+  }
+}
+
+/* Tabular numbers everywhere in grids & metrics */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sleek IDE scrollbars */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--ssms-scrollbar-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ssms-scrollbar-thumb);
+  border: 2px solid var(--ssms-scrollbar-track);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ssms-scrollbar-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: var(--ssms-scrollbar-track);
+}
+
+/* CodeMirror overrides to fill pane seamlessly */
+.cm-editor {
+  height: 100%;
+  font-family: var(--font-mono) !important;
+  font-size: 13.5px !important;
+  line-height: 1.55 !important;
+  user-select: text;
+}
+
+.cm-editor.cm-focused {
+  outline: none !important;
+}
+
+.cm-scroller {
+  overflow: auto !important;
+  font-family: var(--font-mono) !important;
+}
+
+.cm-content {
+  padding: 10px 0 60px 0 !important;
+}
+
+.cm-gutters {
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  user-select: none;
+}
+
+.cm-tooltip {
+  font-family: var(--font-mono) !important;
+  font-size: 12.5px !important;
+}
+
+.selectable {
+  user-select: text;
+}

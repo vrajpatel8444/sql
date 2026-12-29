@@ -1,0 +1,6 @@
+{
+  "name": "SQL Server Management Studio 22",
+  "description": "A browser-based SQL Server Management Studio 22 workbench for writing, executing, and learning T-SQL queries with real multi-database execution, Object Explorer, graphical execution plans, and a built-in query library.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
